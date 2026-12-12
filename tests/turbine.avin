@@ -1,0 +1,194 @@
+module tests
+
+// The middleware in compiled turbine route tables: the routes of the covered subtree sharing a
+// client's bucket, routes outside it unlimited; the table's own `404` and `405` inside the subtree
+// taking tokens like any request, and refused once the bucket is empty; the block form and the
+// builder form answering alike; a router mounted at `/` and the `404` its parent answers; clients
+// behind a proxy sharing its bucket; and requests through a server.
+import avin.net.http
+import avin.net.http.{Handler, Response, ServerRequest}
+import avin.time.seconds
+import dev.turbineserver.rate_limit.{rateLimit, RateLimiter}
+import dev.turbineserver.turbine.{get, mount, post, router, Router, RouteTable, scope, use}
+
+// A handler answering 200 with `name`, counting each request on `counter`.
+named(name: string, counter: Counter) -> Handler = _ ->
+  counter.seen.add(1)
+  Response.text(200, name)
+
+// An app whose `/api` subtree is limited by `limiter`, declared by blocks.
+blockApp(limiter: RateLimiter, counter: Counter) -> Router = router
+  get("/open", named("open", counter))
+  scope("/api")
+    use(limiter.middleware)
+    get("/a", named("a", counter))
+    get("/b", named("b", counter))
+    post("/b", named("posted", counter))
+
+// The same app, built.
+builtApp(limiter: RateLimiter, counter: Counter) -> Router = router()
+  .get("/open", named("open", counter))
+  .mount(
+    "/api",
+    router().use(limiter.middleware).get("/a", named("a", counter)).get("/b", named("b", counter)).post(
+      "/b",
+      named("posted", counter)
+    )
+  )
+
+// The table `r` compiles to, trapping where it does not compile.
+compiled(r: Router) -> RouteTable = r.compile() match
+  Ok(table) -> table
+  Err(problems) -> fail(s"the router does not compile: ${problems.mkString("; ")}")
+
+// The status `table` answers `method` on `target` from `address`.
+statusOf(table: RouteTable, target: string, address: string = "9.9.9.9", method: string = "GET") -> int =
+  table.handle(ServerRequest(method, target, remote = Some(address))).status
+
+// What the app's table answers, for an app declared either way: the subtree's routes sharing one
+// bucket for each client, the routes outside it unlimited, a token coming back with time.
+limitedAnswers(app: (RateLimiter, Counter) -> Router)
+  val c = TestClock()
+  val counter = Counter()
+  val table = compiled(app(RateLimiter(1, seconds(60), burst = 2, clock = c.read), counter))
+  val at = (target: string) -> statusOf(table, target)
+  assertEq([at("/api/a"), at("/api/b"), at("/open"), at("/open"), at("/api/a")], [200, 200, 200, 200, 429])
+  assertEq(counter.seen.load(), 4)
+  val refused = table.handle(ServerRequest("GET", "/api/b", remote = Some("9.9.9.9")))
+  assertEq(s"${refused.status} ${refused.header("Retry-After")} ${refused.text.trim}", "429 Some(60) Too Many Requests")
+  assertEq(statusOf(table, "/api/a", "8.8.8.8"), 200)
+  c.at(60000)
+  assertEq([at("/api/a"), at("/api/a")], [200, 429])
+
+// What the app's table answers for paths and methods it has no route for, for an app declared either
+// way: inside the subtree the `404` and `405` take a token each and are refused once none is left,
+// outside it they are never limited.
+unmatchedAnswers(app: (RateLimiter, Counter) -> Router)
+  val c = TestClock()
+  val counter = Counter()
+  val table = compiled(app(RateLimiter(1, seconds(60), burst = 3, clock = c.read), counter))
+  assertEq(statusOf(table, "/api/nothing"), 404)
+  val wrongMethod = table.handle(ServerRequest("DELETE", "/api/b", remote = Some("9.9.9.9")))
+  assertEq(s"${wrongMethod.status} ${wrongMethod.header("Allow").isDefined}", "405 true")
+  assertEq(statusOf(table, "/api/a"), 200)
+  val missing = table.handle(ServerRequest("GET", "/api/nothing", remote = Some("9.9.9.9")))
+  assertEq(s"${missing.status} ${missing.header("Retry-After")}", "429 Some(60)")
+  assertEq(statusOf(table, "/api/b", method = "DELETE"), 429)
+  assertEq(statusOf(table, "/api/a"), 429)
+  assertEq(counter.seen.load(), 1)
+  assertEq([statusOf(table, "/nothing"), statusOf(table, "/nothing"), statusOf(table, "/nothing")], [404, 404, 404])
+  assertEq([statusOf(table, "/open", method = "DELETE"), statusOf(table, "/open", method = "DELETE")], [405, 405])
+
+@test("the subtree's routes share a client's bucket and routes outside it are unlimited, in the block form")
+blockLimited()
+  limitedAnswers(blockApp)
+
+@test("the subtree's routes share a client's bucket and routes outside it are unlimited, in the builder form")
+builtLimited()
+  limitedAnswers(builtApp)
+
+@test("the table's own `404` and `405` inside the subtree count against the limit, in the block form")
+blockUnmatched()
+  unmatchedAnswers(blockApp)
+
+@test("the table's own `404` and `405` inside the subtree count against the limit, in the builder form")
+builtUnmatched()
+  unmatchedAnswers(builtApp)
+
+@test("the block form and the builder form list the same routes, each covered by one middleware under `/api`")
+sameEndpoints()
+  val listing = (t: RouteTable) -> t.endpoints.map(e -> s"${e.method} ${e.pattern} ${e.middleware.size}")
+  val block = compiled(blockApp(RateLimiter(1, seconds(1)), Counter()))
+  val built = compiled(builtApp(RateLimiter(1, seconds(1)), Counter()))
+  assertEq(listing(block), ["GET /open 0", "GET /api/a 1", "GET /api/b 1", "POST /api/b 1"])
+  assertEq(listing(built), listing(block))
+
+@test("one limiter attached to two routers draws on one bucket for a client; `rateLimit` makes buckets for each")
+sharedBuckets()
+  val c = TestClock()
+  val limiter = RateLimiter(1, seconds(60), clock = c.read)
+  val shared = router
+    scope("/a")
+      use(limiter.middleware)
+      get("/x", _ -> Response.text(200, "a"))
+    scope("/b")
+      use(limiter.middleware)
+      get("/x", _ -> Response.text(200, "b"))
+  val sharedTable = compiled(shared)
+  assertEq([statusOf(sharedTable, "/a/x"), statusOf(sharedTable, "/b/x")], [200, 429])
+  val apart = router
+    scope("/a")
+      use(rateLimit(1, seconds(60)))
+      get("/x", _ -> Response.text(200, "a"))
+    scope("/b")
+      use(rateLimit(1, seconds(60)))
+      get("/x", _ -> Response.text(200, "b"))
+  val apartTable = compiled(apart)
+  assertEq(
+    [
+      statusOf(apartTable, "/a/x"),
+      statusOf(apartTable, "/b/x"),
+      statusOf(apartTable, "/a/x"),
+      statusOf(apartTable, "/b/x")
+    ],
+    [200, 200, 429, 429]
+  )
+
+@test("`rateLimit` keys by a function given it, and traps as the limiter does")
+rateLimitKeyed()
+  val app = router
+    use(rateLimit(1, seconds(60), key = r -> r.header("X-Api-Key").getOrElse("anonymous")))
+    get("/x", _ -> Response.text(200, "x"))
+  val table = compiled(app)
+  val withKey = (k: string, address: string) -> table.handle(
+    ServerRequest("GET", "/x", Vector(("X-Api-Key", k)), remote = Some(address))
+  ).status
+  assertEq([withKey("k1", "1.1.1.1"), withKey("k1", "2.2.2.2"), withKey("k2", "1.1.1.1")], [200, 429, 200])
+
+@test(should_trap: "a burst of 0 tokens: it is at least one")
+rateLimitTrap()
+  _ = rateLimit(1, seconds(1), burst = 0)
+
+@test("a router mounted at `/` limits its routes and their `405`, but a `404` runs only the parent's middleware")
+mountedAtRoot()
+  val c = TestClock()
+  val inner = router
+    use(RateLimiter(1, seconds(60), clock = c.read).middleware)
+    post("/items", _ -> Response.text(200, "posted"))
+  val uncovered = router
+    get("/open", _ -> Response.text(200, "open"))
+    mount("/", inner)
+  val table = compiled(uncovered)
+  assertEq([statusOf(table, "/items", method = "POST"), statusOf(table, "/items")], [200, 429])
+  assertEq([statusOf(table, "/nothing"), statusOf(table, "/nothing")], [404, 404])
+  val covering = router
+    use(RateLimiter(1, seconds(60), clock = c.read).middleware)
+    get("/open", _ -> Response.text(200, "open"))
+    mount("/", router().post("/items", _ -> Response.text(200, "posted")))
+  val coveredTable = compiled(covering)
+  assertEq([statusOf(coveredTable, "/nothing"), statusOf(coveredTable, "/nothing")], [404, 429])
+
+@test("behind a proxy every client shares the proxy's bucket, whatever `X-Forwarded-For` says")
+behindProxy()
+  val forwarded = (table: RouteTable, client: string) -> table.handle(
+    ServerRequest("GET", "/x", Vector(("X-Forwarded-For", client)), remote = Some("10.0.0.5"))
+  ).status
+  val unresolved = router
+    use(rateLimit(1, seconds(60)))
+    get("/x", _ -> Response.text(200, "x"))
+  val proxied = compiled(unresolved)
+  assertEq([forwarded(proxied, "1.1.1.1"), forwarded(proxied, "2.2.2.2")], [200, 429])
+
+@test("through a server: the subtree limited by the client's address, `429` with `Retry-After`, its `404` counted")
+throughServer()
+  val counter = Counter()
+  val table = compiled(blockApp(RateLimiter(1, seconds(3600), burst = 2), counter))
+  val server = http.serve("127.0.0.1", 0, table.handle).ok.get
+  defer server.shutdown()
+  val base = s"http://127.0.0.1:${server.port()}"
+  assertEq(http.get(base + "/api/a").ok.get.status, 200)
+  assertEq(http.get(base + "/api/nothing").ok.get.status, 404)
+  val refused = http.get(base + "/api/b").ok.get
+  assertEq(s"${refused.status} ${refused.header("Retry-After")}", "429 Some(3600)")
+  assertEq(http.get(base + "/open").ok.get.status, 200)
+  assertEq(counter.seen.load(), 2)

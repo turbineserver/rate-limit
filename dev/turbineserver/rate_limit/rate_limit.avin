@@ -1,0 +1,75 @@
+module dev.turbineserver.rate_limit
+
+// Rate limiting for turbine: a middleware giving each client a token bucket, a request taking a
+// token and one arriving at an empty bucket answered `429 Too Many Requests` with a `Retry-After`
+// saying when the next token comes. Buckets are kept by a key, the client's address unless the
+// limiter is given another way to tell clients apart. The buckets are the `resilience` package's
+// `RateLimiter`, which limits work of any kind.
+
+import avin.net.http.{ErrorPage, plainError, reasonPhrase, Response, ServerRequest}
+import avin.time.{Duration, monotonic}
+import dev.avinlang.resilience
+import dev.avinlang.resilience.Clock
+import dev.turbineserver.turbine.Middleware
+
+// The key a limiter keeps a request's bucket by unless given another: the client's address, or `""`
+// for a request with none, so every such request shares one bucket. Behind a reverse proxy the
+// address is the proxy's unless turbine's `trustedProxies` has run first and put the client's there.
+clientAddress(request: ServerRequest) -> string = request.remote.getOrElse("")
+
+// The middleware giving each client `burst` requests at once and `rate` every `per` after that, its
+// bucket kept by `key`, at most `maxKeys` buckets held: `RateLimiter(rate, per, burst, key,
+// maxKeys).middleware`, trapping where that traps. Each call makes buckets of its own.
+rateLimit(
+    rate: int,
+    per: Duration,
+    burst: int = rate,
+    key: @sendable (ServerRequest) -> string = clientAddress,
+    maxKeys: int = 10000
+) -> Middleware = RateLimiter(rate, per, burst, key, maxKeys).middleware
+
+// A token bucket for each key: `burst` tokens to begin with and at most, filled again at `rate`
+// tokens every `per`, so a client may send `burst` requests at once and `rate` every `per` after
+// that. A request takes one token; one finding none is refused for as long as the next token takes
+// to come. A key's bucket is kept by `key`, the client's address unless given another. At most
+// `maxKeys` buckets are held: making one more first forgets every bucket full again, and where none
+// is, the one nearest to full, the one whose forgetting changes least. A rate, a burst or a
+// `maxKeys` below one traps, and so does a `per` too short to give each of `rate` tokens a whole
+// microsecond. The time is read from `clock`; `errors` renders the `429`.
+//
+// Every middleware made from one limiter shares its buckets, so a client's requests to every router
+// it is attached to draw on one bucket.
+class RateLimiter(
+    val rate: int,
+    val per: Duration,
+    val burst: int = rate,
+    private val key: @sendable (ServerRequest) -> string = clientAddress,
+    val maxKeys: int = 10000,
+    private val clock: Clock = monotonic,
+    private val errors: ErrorPage = plainError
+): Sendable
+  private val buckets = resilience.RateLimiter(rate, per, burst, maxKeys, clock)
+
+  // The middleware that answers a request whose bucket is empty `429`, with `Retry-After` in whole
+  // seconds, at least one, and passes every other on. In a router it covers every request under the
+  // prefix the router is mounted at, those the route table answers `404` or `405` included.
+  middleware -> Middleware = next -> request -> admit(key(request)) match
+    Ok(()) -> next(request)
+    Err(wait) -> rendered(errors, 429).withHeader("Retry-After", retryAfter(wait).toString())
+
+  // Takes a token from the bucket of `k`: `Ok` where there was one, and `Err` of how long until the
+  // next comes where there was none.
+  admit(k: string) -> Result[unit, Duration] = buckets.admit(k)
+
+  // How many buckets are held now.
+  size -> int = buckets.size
+
+// `wait` in whole seconds, a part of one counting as one, and at least one.
+private retryAfter(wait: Duration) -> long
+  val whole = (wait.micros + 999999) / 1000000
+  if whole < 1 then 1 else whole
+
+// `page`'s rendering of `status`, carrying that status whatever `page` answered.
+private rendered(page: ErrorPage, status: int) -> Response
+  val r = page(status)
+  Response(status, reasonPhrase(status), r.headers, r.body, r.streamed)

@@ -1,0 +1,25 @@
+module tests
+
+// What the tests share: a clock the test moves itself, so no test sleeps; a handler that counts the
+// requests reaching it; and requests from a given address.
+import avin.net.http.{Handler, Response, ServerRequest}
+import avin.threads.Atomic
+import avin.time.Duration
+
+// A clock standing still until the test moves it, starting at zero.
+class TestClock(): Sendable
+  val now = Atomic(long(0))
+  read -> @sendable () -> Duration = () -> Duration(now.load())
+  at(ms: long) = now.store(ms * 1000)
+
+// How many requests reached a handler.
+class Counter(): Sendable
+  val seen = Atomic(0)
+
+// A handler answering 200 `ok`, counting each request on `counter`.
+counting(counter: Counter) -> Handler = _ ->
+  counter.seen.add(1)
+  Response.text(200, "ok")
+
+// A `GET` for `target` from the client at `address`.
+from(address: string, target: string = "/") -> ServerRequest = ServerRequest("GET", target, remote = Some(address))

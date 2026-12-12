@@ -1,0 +1,179 @@
+module tests
+
+// The limiter on its own, on a clock the test moves: a burst taken at once and the next refused with
+// how long until a token comes; tokens filled again at the rate, never past the burst; a burst of
+// one; `Retry-After` in whole seconds rounded up and at least one; buckets kept apart by key, the
+// client's address by default (`""` for a request with none) or a key function's; at most `maxKeys`
+// buckets held, making room by forgetting the full ones, or the one nearest full; the `429` rendered
+// by an error page; threads taking tokens at once, exactly the burst admitted for one key and for each
+// of several; and the limits that trap.
+import avin.net.http.{Response, ServerRequest}
+import avin.threads.{Atomic, spawn}
+import avin.time.{millis, seconds}
+import dev.turbineserver.rate_limit.{clientAddress, RateLimiter}
+
+// A line showing `r`'s status, its `Retry-After` and its body.
+answered(r: Response) -> string = s"${r.status} ${r.header("Retry-After")} ${r.text.trim}"
+
+@test("a burst is taken at once, the next refused `429` with `Retry-After`, and tokens come back at the rate")
+burstAndRefill()
+  val c = TestClock()
+  val limiter = RateLimiter(2, seconds(1), burst = 3, clock = c.read)
+  assertEq(s"${limiter.rate} ${limiter.per} ${limiter.burst} ${limiter.maxKeys}", "2 1s 3 10000")
+  val h = limiter.middleware(_ -> Response.text(200, "ok"))
+  val answers = Vector.tabulate(4, _ -> answered(h(from("10.0.0.1"))))
+  assertEq(answers, ["200 None ok", "200 None ok", "200 None ok", "429 Some(1) Too Many Requests"])
+  assertEq(s"${limiter.admit("10.0.0.1")}", "Err(500ms)")
+  c.at(499)
+  assertEq(s"${limiter.admit("10.0.0.1")}", "Err(1ms)")
+  c.at(500)
+  assertEq(s"${limiter.admit("10.0.0.1")}", "Ok(())")
+  assertEq(s"${limiter.admit("10.0.0.1")}", "Err(500ms)")
+
+@test("a long wait fills a bucket to the burst and no further")
+fillsToBurst()
+  val c = TestClock()
+  val limiter = RateLimiter(2, seconds(1), burst = 3, clock = c.read)
+  for _ in 0 ..< 4
+    _ = limiter.admit("10.0.0.1")
+  c.at(60000)
+  val taken = Vector.tabulate(4, _ -> s"${limiter.admit("10.0.0.1")}")
+  assertEq(taken, ["Ok(())", "Ok(())", "Ok(())", "Err(500ms)"])
+
+@test("each client has a bucket of its own, and requests with no address share the bucket `\"\"`")
+keyedByAddress()
+  val c = TestClock()
+  val limiter = RateLimiter(2, seconds(1), burst = 3, clock = c.read)
+  val h = limiter.middleware(_ -> Response.text(200, "ok"))
+  for _ in 0 ..< 4
+    _ = h(from("10.0.0.1"))
+  assertEq(h(from("10.0.0.2")).status, 200)
+  assertEq([clientAddress(from("::1")), clientAddress(ServerRequest("GET", "/"))], ["::1", ""])
+  assertEq(h(ServerRequest("GET", "/")).status, 200)
+  assertEq(s"${[limiter.admit(""), limiter.admit(""), limiter.admit("")]}", "[Ok(()), Ok(()), Err(500ms)]")
+
+@test("a burst of one, and `Retry-After` rounded up to whole seconds, never zero")
+retryAfterRounding()
+  val c = TestClock()
+  val slow = RateLimiter(1, seconds(90), burst = 1, clock = c.read)
+  val sh = slow.middleware(_ -> Response.empty(204))
+  assertEq([sh(from("a")).status, sh(from("a")).status], [204, 429])
+  assertEq(sh(from("a")).header("Retry-After"), Some("90"))
+  val fast = RateLimiter(1000, seconds(1), burst = 1, clock = c.read)
+  val fh = fast.middleware(_ -> Response.empty(204))
+  _ = fh(from("a"))
+  assertEq(s"${fast.admit("a")} ${fh(from("a")).header("Retry-After")}", "Err(1ms) Some(1)")
+
+@test("a key of the program's own keeps buckets by it, whatever the address")
+ownKey()
+  val c = TestClock()
+  val keyed = RateLimiter(1, seconds(10), clock = c.read, key = r -> r.header("X-Api-Key").getOrElse("anonymous"))
+  val kh = keyed.middleware(_ -> Response.empty(204))
+  val withKey = (k: string, address: string) -> ServerRequest(
+    "GET",
+    "/",
+    Vector(("X-Api-Key", k)),
+    remote = Some(address)
+  )
+  assertEq(
+    [kh(withKey("k1", "1.1.1.1")).status, kh(withKey("k1", "2.2.2.2")).status, kh(withKey("k2", "1.1.1.1")).status],
+    [204, 429, 204]
+  )
+  assertEq([kh(ServerRequest("GET", "/")).status, kh(ServerRequest("GET", "/")).status], [204, 429])
+
+@test("at most `maxKeys` buckets are held: a full one is forgotten first, and where none is, the one nearest full")
+boundedBuckets()
+  val c = TestClock()
+  c.at(100000)
+  val small = RateLimiter(1, seconds(1), burst = 2, maxKeys = 2, clock = c.read)
+  _ = small.admit("x")
+  _ = small.admit("y")
+  _ = small.admit("y")
+  assertEq(small.size, 2)
+  c.at(101000)
+  assertEq(s"${small.admit("z")} ${small.size}", "Ok(()) 2")
+  assertEq(s"${[small.admit("y"), small.admit("y")]}", "[Ok(()), Err(1s)]")
+  _ = small.admit("w")
+  assertEq(small.size, 2)
+  assertEq(
+    s"${[small.admit("y"), small.admit("w"), small.admit("w"), small.admit("z")]}",
+    "[Err(1s), Ok(()), Err(1s), Ok(())]"
+  )
+  val one = RateLimiter(1, seconds(1), burst = 1, maxKeys = 1, clock = c.read)
+  assertEq(s"${[one.admit("p"), one.admit("q"), one.admit("p")]} ${one.size}", "[Ok(()), Ok(()), Ok(())] 1")
+
+@test("an error page renders the `429`, which still says when to try again")
+errorPage()
+  val c = TestClock()
+  val paged = RateLimiter(1, seconds(3), clock = c.read, errors = s -> Response.json(s, s"{\"status\":$s}"))
+  val ph = paged.middleware(_ -> Response.empty(204))
+  _ = ph(from("a"))
+  val refused = ph(from("a"))
+  assertEq(
+    s"${refused.status} ${refused.reason} ${refused.headers} ${refused.text}",
+    "429 Too Many Requests [(Content-Type, application/json), (Retry-After, 3)] {\"status\":429}"
+  )
+
+@test("an error page answering another status still gives `429` with its reason")
+errorPageStatus()
+  val c = TestClock()
+  val paged = RateLimiter(1, seconds(3), clock = c.read, errors = _ -> Response.text(500, "busy"))
+  val ph = paged.middleware(_ -> Response.empty(204))
+  _ = ph(from("a"))
+  val refused = ph(from("a"))
+  assertEq(
+    s"${refused.status} ${refused.reason} ${refused.text} ${refused.header("Retry-After")}",
+    "429 Too Many Requests busy Some(3)"
+  )
+
+@test("eight threads taking 50 tokens each from one bucket of five: exactly five admitted")
+threadsOneKey()
+  val c = TestClock()
+  val shared = RateLimiter(1, seconds(3600), burst = 5, clock = c.read)
+  val admitted = Atomic(0)
+  val threads = Vector.tabulate(8, _ -> spawn(() ->
+    for _ in 0 ..< 50
+      if shared.admit("one").isOk then _ = admitted.add(1)
+    ()))
+  for t in threads
+    t.join()
+  assertEq(admitted.load(), 5)
+
+@test("eight threads through the middleware, each its own key and all of them a shared one")
+threadsManyKeys()
+  val c = TestClock()
+  val perKey = RateLimiter(1, seconds(3600), burst = 3, clock = c.read)
+  val ok = perKey.middleware(_ -> Response.empty(204))
+  val own = Atomic(0)
+  val common = Atomic(0)
+  val workers = Vector.tabulate(8, w -> spawn(() ->
+    for _ in 0 ..< 20
+      if ok(from(s"10.1.0.$w")).status == 204 then _ = own.add(1)
+      if ok(from("10.9.9.9")).status == 204 then _ = common.add(1)
+    ()))
+  for w in workers
+    w.join()
+  assertEq([own.load(), common.load(), perKey.size], [24, 3, 9])
+
+@test("the smallest limits are taken: a rate, a burst and `maxKeys` of one, a thousand tokens a millisecond")
+smallestLimits()
+  assertEq(RateLimiter(1, seconds(1)).rate, 1)
+  assertEq(RateLimiter(5, seconds(1), burst = 1).burst, 1)
+  assertEq(RateLimiter(1, seconds(1), maxKeys = 1).maxKeys, 1)
+  assertEq(s"${RateLimiter(1000, millis(1)).per}", "1ms")
+
+@test(should_trap: "a rate of 0 tokens: it is at least one")
+rateTrap()
+  _ = RateLimiter(0, seconds(1))
+
+@test(should_trap: "a burst of -1 tokens: it is at least one")
+burstTrap()
+  _ = RateLimiter(5, seconds(1), burst = -1)
+
+@test(should_trap: "a limit of 0 keys: it is at least one")
+keysTrap()
+  _ = RateLimiter(1, seconds(1), maxKeys = 0)
+
+@test(should_trap: "1001 tokens every 1ms: each token needs at least a microsecond")
+perTrap()
+  _ = RateLimiter(1001, millis(1))
