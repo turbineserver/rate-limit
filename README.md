@@ -76,7 +76,17 @@ The client's address is the request's `remote`. Behind a reverse proxy that is t
 so every client shares the proxy's one bucket, whatever `X-Forwarded-For` says. turbine's
 trusted-proxy middleware, `trustedProxies`, attached in the root router before `rateLimit`, puts the
 client's own address, read from `Forwarded` or `X-Forwarded-For`, in `remote` first, and then each
-client has a bucket of its own.
+client has a bucket of its own:
+
+```avin
+val proxied = router
+  use(trustedProxies(["10.0.0.0/8"]))
+  use(rateLimit(10, seconds(1)))
+  get("/items", items)
+```
+
+A request from a peer outside the trusted blocks keeps its own address, whatever it forwards, so a
+client cannot dodge its bucket by sending `X-Forwarded-For` itself.
 
 ## Where it applies
 

@@ -4,12 +4,13 @@ module tests
 // client's bucket, routes outside it unlimited; the table's own `404` and `405` inside the subtree
 // taking tokens like any request, and refused once the bucket is empty; the block form and the
 // builder form answering alike; a router mounted at `/` and the `404` its parent answers; clients
-// behind a proxy sharing its bucket; and requests through a server.
+// behind a proxy sharing its bucket, and told apart once `trustedProxies` has run first, but only
+// behind a trusted peer; and requests through a server.
 import avin.net.http
 import avin.net.http.{Handler, Response, ServerRequest}
 import avin.time.seconds
 import dev.turbineserver.rate_limit.{rateLimit, RateLimiter}
-import dev.turbineserver.turbine.{get, mount, post, router, Router, RouteTable, scope, use}
+import dev.turbineserver.turbine.{get, mount, post, router, Router, RouteTable, scope, trustedProxies, use}
 
 // A handler answering 200 with `name`, counting each request on `counter`.
 named(name: string, counter: Counter) -> Handler = _ ->
@@ -178,6 +179,47 @@ behindProxy()
     get("/x", _ -> Response.text(200, "x"))
   val proxied = compiled(unresolved)
   assertEq([forwarded(proxied, "1.1.1.1"), forwarded(proxied, "2.2.2.2")], [200, 429])
+
+// An app trusting the proxies in `10.0.0.0/8` at its root, then limited by `limiter`.
+proxiedApp(limiter: RateLimiter) -> RouteTable
+  val app = router
+    use(trustedProxies(["10.0.0.0/8"]))
+    use(limiter.middleware)
+    get("/x", _ -> Response.text(200, "x"))
+  compiled(app)
+
+// The status `table` answers a `GET /x` from the peer `peer` saying it forwards for `client`.
+forwardedStatus(table: RouteTable, peer: string, client: string) -> int =
+  table.handle(ServerRequest("GET", "/x", Vector(("X-Forwarded-For", client)), remote = Some(peer))).status
+
+@test("`trustedProxies` in the root router before `rateLimit` gives each forwarded client its own bucket")
+trustedProxyResolved()
+  val c = TestClock()
+  val table = proxiedApp(RateLimiter(1, seconds(60), clock = c.read))
+  val at = (client: string) -> forwardedStatus(table, "10.0.0.5", client)
+  assertEq([at("1.1.1.1"), at("2.2.2.2"), at("1.1.1.1"), at("2.2.2.2")], [200, 200, 429, 429])
+
+@test("a forwarded address from an untrusted peer is ignored: those requests share the peer's bucket")
+untrustedPeerIgnored()
+  val c = TestClock()
+  val table = proxiedApp(RateLimiter(1, seconds(60), clock = c.read))
+  val untrusted = (client: string) -> forwardedStatus(table, "203.0.113.9", client)
+  assertEq([untrusted("1.1.1.1"), untrusted("2.2.2.2")], [200, 429])
+  assertEq(statusOf(table, "/x", "203.0.113.9"), 429)
+  assertEq(forwardedStatus(table, "10.0.0.5", "203.0.113.9"), 429)
+  assertEq(forwardedStatus(table, "10.0.0.5", "1.1.1.1"), 200)
+
+@test("two clients behind the same trusted proxy do not drain each other, nor the proxy's own bucket")
+trustedProxyClientsApart()
+  val c = TestClock()
+  val limiter = RateLimiter(1, seconds(60), burst = 3, clock = c.read)
+  val table = proxiedApp(limiter)
+  val at = (client: string) -> forwardedStatus(table, "10.0.0.5", client)
+  assertEq(Vector.tabulate(4, _ -> at("1.1.1.1")), [200, 200, 200, 429])
+  assertEq(Vector.tabulate(4, _ -> at("2.2.2.2")), [200, 200, 200, 429])
+  assertEq(at("1.1.1.1"), 429)
+  assertEq(statusOf(table, "/x", "10.0.0.5"), 200)
+  assertEq(limiter.size, 3)
 
 @test("through a server: the subtree limited by the client's address, `429` with `Retry-After`, its `404` counted")
 throughServer()

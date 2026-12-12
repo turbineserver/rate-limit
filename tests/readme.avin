@@ -1,13 +1,14 @@
 module tests
 
 // The README's examples: `/api` and `/login` limited and served, `/health` not; the same `/api`
-// built; the limiter's options, `admit`, `size` and its traps; and the table's own `404` and `405`
+// built; the limiter's options, `admit`, `size` and its traps; clients behind a proxy sharing its
+// bucket, and told apart once `trustedProxies` runs first; and the table's own `404` and `405`
 // limited, under a router mounted at `/` only from the root.
 import avin.net.http
 import avin.net.http.{Response, ServerRequest}
 import avin.time.{minutes, seconds}
 import dev.turbineserver.rate_limit.{clientAddress, rateLimit, RateLimiter}
-import dev.turbineserver.turbine.{get, mount, post, router, RouteTable, scope, use}
+import dev.turbineserver.turbine.{get, mount, post, router, RouteTable, scope, trustedProxies, use}
 
 readmeItems(r: ServerRequest) -> Response = Response.text(200, "the items")
 
@@ -21,6 +22,11 @@ val readmeApp = router
   scope("/login")
     use(rateLimit(5, minutes(1)))
     post("/", readmeLogin)
+
+val readmeProxied = router
+  use(trustedProxies(["10.0.0.0/8"]))
+  use(rateLimit(10, seconds(1)))
+  get("/items", readmeItems)
 
 // The README's builder form of `/api`.
 readmeBuilt() -> RouteTable = router()
@@ -95,6 +101,17 @@ readmeProxy()
   val first = Vector.tabulate(5, n -> forwardedFrom(s"1.1.1.$n"))
   assertEq(first, [200, 200, 200, 200, 200])
   assertEq(forwardedFrom("2.2.2.2"), 429)
+
+@test("the README's proxy example: behind a trusted proxy each client has its own bucket, behind another peer not")
+readmeProxyExample()
+  val table = readmeProxied.compile().ok.get
+  val via = (peer: string, client: string) -> table.handle(
+    ServerRequest("GET", "/items", Vector(("X-Forwarded-For", client)), remote = Some(peer))
+  ).status
+  assertEq(Vector.tabulate(11, _ -> via("10.1.2.3", "1.1.1.1")).last, 429)
+  assertEq(via("10.1.2.3", "2.2.2.2"), 200)
+  val dodging = Vector.tabulate(11, n -> via("198.51.100.7", s"3.3.3.$n"))
+  assertEq(s"${dodging.take(10).forall(s -> s == 200)} ${dodging.last}", "true 429")
 
 @test("the README's scoping rule: the `404` and `405` limited, under a router mounted at `/` only from the root")
 readmeWhereItApplies()
