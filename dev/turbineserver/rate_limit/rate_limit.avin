@@ -6,7 +6,7 @@ module dev.turbineserver.rate_limit
 // limiter is given another way to tell clients apart. The buckets are the `resilience` package's
 // `RateLimiter`, which limits work of any kind.
 
-import avin.net.http.{ErrorPage, plainError, reasonPhrase, Response, ServerRequest}
+import avin.net.http.{ErrorPage, plainError, rendered, ServerRequest}
 import avin.time.{Duration, monotonic}
 import dev.avinlang.resilience
 import dev.avinlang.resilience.Clock
@@ -68,8 +68,3 @@ class RateLimiter(
 private retryAfter(wait: Duration) -> long
   val whole = (wait.micros + 999999) / 1000000
   if whole < 1 then 1 else whole
-
-// `page`'s rendering of `status`, carrying that status whatever `page` answered.
-private rendered(page: ErrorPage, status: int) -> Response
-  val r = page(status)
-  Response(status, reasonPhrase(status), r.headers, r.body, r.streamed)
