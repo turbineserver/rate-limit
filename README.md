@@ -8,7 +8,7 @@ of its own, such as an API key header.
 
 ```hocon
 dependencies {
-  rate-limit { git = "github.com/turbineserver/rate-limit", version = "0.0.2" }
+  rate-limit { git = "github.com/turbineserver/rate-limit", version = "0.0.3" }
 }
 ```
 
