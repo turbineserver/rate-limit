@@ -102,28 +102,16 @@ boundedBuckets()
   val one = RateLimiter(1, seconds(1), burst = 1, maxKeys = 1, clock = c.read)
   assertEq(s"${[one.admit("p"), one.admit("q"), one.admit("p")]} ${one.size}", "[Ok(()), Ok(()), Ok(())] 1")
 
-@test("an error page renders the `429`, which still says when to try again")
-errorPage()
+@test("a request no table handed on gets the plain `429` with `Retry-After`")
+plainRefusal()
   val c = TestClock()
-  val paged = RateLimiter(1, seconds(3), clock = c.read, errors = s -> Response.json(s, s"{\"status\":$s}"))
-  val ph = paged.middleware(_ -> Response.empty(204))
+  val limited = RateLimiter(1, seconds(3), clock = c.read)
+  val ph = limited.middleware(_ -> Response.empty(204))
   _ = ph(from("a"))
   val refused = ph(from("a"))
   assertEq(
     s"${refused.status} ${refused.reason} ${refused.headers} ${refused.text}",
-    "429 Too Many Requests [(Content-Type, application/json), (Retry-After, 3)] {\"status\":429}"
-  )
-
-@test("an error page answering another status still gives `429` with its reason")
-errorPageStatus()
-  val c = TestClock()
-  val paged = RateLimiter(1, seconds(3), clock = c.read, errors = _ -> Response.text(500, "busy"))
-  val ph = paged.middleware(_ -> Response.empty(204))
-  _ = ph(from("a"))
-  val refused = ph(from("a"))
-  assertEq(
-    s"${refused.status} ${refused.reason} ${refused.text} ${refused.header("Retry-After")}",
-    "429 Too Many Requests busy Some(3)"
+    "429 Too Many Requests [(Content-Type, text/plain; charset=utf-8), (Retry-After, 3)] Too Many Requests\n"
   )
 
 @test("eight threads taking 50 tokens each from one bucket of five: exactly five admitted")

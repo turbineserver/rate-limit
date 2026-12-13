@@ -10,7 +10,10 @@ import avin.net.http
 import avin.net.http.{Handler, Response, ServerRequest}
 import avin.time.seconds
 import dev.turbineserver.rate_limit.{rateLimit, RateLimiter}
-import dev.turbineserver.turbine.{get, mount, post, router, Router, RouteTable, scope, trustedProxies, use}
+
+import dev.turbineserver.turbine.{
+  ErrorFormat, errorFormat, get, mount, post, router, Router, RouteTable, scope, trustedProxies, use
+}
 
 // A handler answering 200 with `name`, counting each request on `counter`.
 named(name: string, counter: Counter) -> Handler = _ ->
@@ -234,3 +237,83 @@ throughServer()
   assertEq(s"${refused.status} ${refused.header("Retry-After")}", "429 Some(3600)")
   assertEq(http.get(base + "/open").ok.get.status, 200)
   assertEq(counter.seen.load(), 2)
+
+// An error format answering `<tag> <status>` as text, so a test sees which format rendered an error.
+tagged(tag: string) -> ErrorFormat = (e, _) -> Response.text(e.status, s"$tag ${e.status}")
+
+// What the table answers `method` on `target`: its status, `Retry-After` and body.
+answerOf(table: RouteTable, target: string, method: string = "GET") -> string
+  val r = table.handle(ServerRequest(method, target, remote = Some("9.9.9.9")))
+  s"${r.status} ${r.header("Retry-After")} ${r.text.trim}"
+
+@test("the `429` is rendered by the root's `errorFormat` and keeps `Retry-After`")
+refusalInRootFormat()
+  val c = TestClock()
+  val limiter = RateLimiter(1, seconds(60), burst = 1, clock = c.read)
+  val app = router
+    errorFormat(tagged("root"))
+    use(limiter.middleware)
+    get("/a", named("a", Counter()))
+  val table = compiled(app)
+  assertEq([answerOf(table, "/a"), answerOf(table, "/a")], ["200 None a", "429 Some(60) root 429"])
+
+@test("the `429` of a router mounted with its own `errorFormat` uses it, and one setting none takes its parent's")
+refusalInMountedFormat()
+  val c = TestClock()
+  val limiter = RateLimiter(1, seconds(60), burst = 1, clock = c.read)
+  val own = router
+    errorFormat(tagged("own"))
+    use(limiter.middleware)
+    get("/a", named("a", Counter()))
+  val inherited = router
+    use(limiter.middleware)
+    get("/b", named("b", Counter()))
+  val table = compiled(router
+    errorFormat(tagged("root"))
+    mount("/own", own)
+    mount("/inh", inherited))
+  assertEq(answerOf(table, "/own/a"), "200 None a")
+  assertEq(answerOf(table, "/own/a"), "429 Some(60) own 429")
+  assertEq(answerOf(table, "/inh/b"), "429 Some(60) root 429")
+
+@test("a root's limiter refuses in the format of the router a request reaches: a mounted router's own, else the root's")
+refusalFormatFollowsRoute()
+  val c = TestClock()
+  val limiter = RateLimiter(1, seconds(60), burst = 1, clock = c.read)
+  val inner = router().errorFormat(tagged("inner")).get("/x", named("x", Counter()))
+  val table = compiled(
+    router().errorFormat(tagged("root")).use(limiter.middleware).get("/a", named("a", Counter())).mount("/in", inner)
+  )
+  assertEq(answerOf(table, "/in/x"), "200 None x")
+  assertEq(answerOf(table, "/in/x"), "429 Some(60) inner 429")
+  assertEq(answerOf(table, "/a"), "429 Some(60) root 429")
+
+@test("the table's own `404` and `405` refused `429` are rendered by the format of their subtree, with `Retry-After`")
+unmatchedRefusalInFormat()
+  val c = TestClock()
+  val limiter = RateLimiter(1, seconds(60), burst = 1, clock = c.read)
+  val table = compiled(router
+    scope("/api")
+      errorFormat(tagged("api"))
+      use(limiter.middleware)
+      get("/a", named("a", Counter()))
+    get("/open", named("open", Counter())))
+  assertEq(answerOf(table, "/api/nothing"), "404 None api 404")
+  assertEq(answerOf(table, "/api/nothing"), "429 Some(60) api 429")
+  assertEq(answerOf(table, "/api/a", "DELETE"), "429 Some(60) api 429")
+  assertEq(answerOf(table, "/nothing"), "404 None Not Found")
+
+@test("a format giving its own `Retry-After` loses it to the limiter's, and the default body is the plain one")
+formatCannotLoseRetryAfter()
+  val c = TestClock()
+  val limiter = RateLimiter(1, seconds(60), burst = 1, clock = c.read)
+  val greedy: ErrorFormat = (e, _) -> Response.text(e.status, "slow").withHeader("Retry-After", "0")
+  val loud = compiled(router().errorFormat(greedy).use(limiter.middleware).get("/a", named("a", Counter())))
+  _ = loud.handle(from("k", "/a"))
+  val r = loud.handle(from("k", "/a"))
+  assertEq(s"${r.status} ${r.headers.filter(h -> h.0 == "Retry-After")} ${r.text}", "429 [(Retry-After, 60)] slow")
+  val plain = compiled(
+    router().use(RateLimiter(1, seconds(60), burst = 1, clock = c.read).middleware).get("/a", named("a", Counter()))
+  )
+  _ = plain.handle(from("k", "/a"))
+  assertEq(plain.handle(from("k", "/a")).text, "Too Many Requests\n")

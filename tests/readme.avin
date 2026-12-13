@@ -8,7 +8,7 @@ import avin.net.http
 import avin.net.http.{Response, ServerRequest}
 import avin.time.{minutes, seconds}
 import dev.turbineserver.rate_limit.{clientAddress, rateLimit, RateLimiter}
-import dev.turbineserver.turbine.{get, mount, post, router, RouteTable, scope, trustedProxies, use}
+import dev.turbineserver.turbine.{errorFormat, get, mount, post, router, RouteTable, scope, trustedProxies, use}
 
 readmeItems(r: ServerRequest) -> Response = Response.text(200, "the items")
 
@@ -129,3 +129,16 @@ readmeWhereItApplies()
     .ok
     .get
   assertEq([readmeStatus(whole, "/itemz"), readmeStatus(whole, "/itemz")], [404, 429])
+
+val readmeLimited = router
+  errorFormat((e, _) -> Response.text(e.status, s"error ${e.status}"))
+  use(rateLimit(1, seconds(60)))
+  get("/items", readmeItems)
+
+@test("the README's error format example: the `429` is rendered by the router's format, with `Retry-After`")
+readmeErrorFormat()
+  val table = readmeLimited.compile().ok.get
+  val ask = () -> table.handle(ServerRequest("GET", "/items", remote = Some("1.1.1.1")))
+  assertEq(ask().status, 200)
+  val refused = ask()
+  assertEq(s"${refused.status} ${refused.header("Retry-After")} ${refused.text}", "429 Some(60) error 429")

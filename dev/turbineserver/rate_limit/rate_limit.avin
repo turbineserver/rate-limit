@@ -6,11 +6,11 @@ module dev.turbineserver.rate_limit
 // limiter is given another way to tell clients apart. The buckets are the `resilience` package's
 // `RateLimiter`, which limits work of any kind.
 
-import avin.net.http.{ErrorPage, plainError, rendered, ServerRequest}
+import avin.net.http.ServerRequest
 import avin.time.{Duration, monotonic}
 import dev.avinlang.resilience
 import dev.avinlang.resilience.Clock
-import dev.turbineserver.turbine.Middleware
+import dev.turbineserver.turbine.{errorResponse, Middleware, StatusError}
 
 // The key a limiter keeps a request's bucket by unless given another: the client's address, or `""`
 // for a request with none, so every such request shares one bucket. Behind a reverse proxy the
@@ -35,7 +35,7 @@ rateLimit(
 // `maxKeys` buckets are held: making one more first forgets every bucket full again, and where none
 // is, the one nearest to full, the one whose forgetting changes least. A rate, a burst or a
 // `maxKeys` below one traps, and so does a `per` too short to give each of `rate` tokens a whole
-// microsecond. The time is read from `clock`; `errors` renders the `429`.
+// microsecond. The time is read from `clock`.
 //
 // Every middleware made from one limiter shares its buckets, so a client's requests to every router
 // it is attached to draw on one bucket.
@@ -45,17 +45,17 @@ class RateLimiter(
     val burst: int = rate,
     private val key: @sendable (ServerRequest) -> string = clientAddress,
     val maxKeys: int = 10000,
-    private val clock: Clock = monotonic,
-    private val errors: ErrorPage = plainError
+    private val clock: Clock = monotonic
 ): Sendable
   private val buckets = resilience.RateLimiter(rate, per, burst, maxKeys, clock)
 
   // The middleware that answers a request whose bucket is empty `429`, with `Retry-After` in whole
   // seconds, at least one, and passes every other on. In a router it covers every request under the
-  // prefix the router is mounted at, those the route table answers `404` or `405` included.
+  // prefix the router is mounted at, those the route table answers `404` or `405` included. The `429`
+  // is rendered by the `errorFormat` in scope for the request, as every error of the application is.
   middleware -> Middleware = next -> request -> admit(key(request)) match
     Ok(()) -> next(request)
-    Err(wait) -> rendered(errors, 429).withHeader("Retry-After", retryAfter(wait).toString())
+    Err(wait) -> errorResponse(request, StatusError(429).withHeader("Retry-After", retryAfter(wait).toString()))
 
   // Takes a token from the bucket of `k`: `Ok` where there was one, and `Err` of how long until the
   // next comes where there was none.
