@@ -25,7 +25,7 @@ rateLimit(
     per: Duration,
     burst: int = rate,
     key: @sendable (ServerRequest) -> string = clientAddress,
-    maxKeys: int = 10000
+    maxKeys: int = 10000,
 ) -> Middleware = RateLimiter(rate, per, burst, key, maxKeys).middleware
 
 // A token bucket for each key: `burst` tokens to begin with and at most, filled again at `rate`
@@ -45,7 +45,7 @@ class RateLimiter(
     val burst: int = rate,
     private val key: @sendable (ServerRequest) -> string = clientAddress,
     val maxKeys: int = 10000,
-    private val clock: Clock = monotonic
+    private val clock: Clock = monotonic,
 ): Sendable
   private val buckets = resilience.RateLimiter(rate, per, burst, maxKeys, clock)
 
@@ -55,7 +55,10 @@ class RateLimiter(
   // is rendered by the `errorFormat` in scope for the request, as every error of the application is.
   middleware -> Middleware = next -> request -> admit(key(request)) match
     Ok(()) -> next(request)
-    Err(wait) -> errorResponse(request, StatusError(429).withHeader("Retry-After", retryAfter(wait).toString()))
+    Err(wait) -> errorResponse(
+      request,
+      StatusError(429).withHeader("Retry-After", retryAfter(wait).toString()),
+    )
 
   // Takes a token from the bucket of `k`: `Ok` where there was one, and `Err` of how long until the
   // next comes where there was none.

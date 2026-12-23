@@ -22,4 +22,7 @@ counting(counter: Counter) -> Handler = _ ->
   Response.text(200, "ok")
 
 // A `GET` for `target` from the client at `address`.
-from(address: string, target: string = "/") -> ServerRequest = ServerRequest("GET", target, remote = Some(address))
+from(
+    address: string,
+    target: string = "/",
+) -> ServerRequest = ServerRequest("GET", target, remote = Some(address))

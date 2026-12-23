@@ -3,3 +3,5 @@ github.com/avin-lang/resilience v0.0.1 sha256:b0943b1016a7acc713a41f528412c7d8fe
 github.com/turbineserver/turbine v0.0.3 sha256:6106c962a48340ee7b4ecc1b79fe6bee79dcbebf8144277938bd574e06c2cbbf
 github.com/turbineserver/turbine v0.0.5 sha256:7604c7dc575ec9bffbdfc4d6b1be1140739d4a12b3716284e18b4d634258e6c8
 github.com/turbineserver/turbine v0.0.7 sha256:0c02b0595d7c4400c463c0bd20adaac657e260b72e0d2a530afb0055e40d9b98
+github.com/turbineserver/turbine v0.0.19 sha256:330ed2aa3e74f600db3c1ea952f6786b841a8e7ad264d30a6c09d258c211a0e8
+github.com/avin-lang/resilience v0.0.3 sha256:69c544742dc02e13bbdb0c081820a3dbb44ec3cca89f0ee53316cb72b284ead4
