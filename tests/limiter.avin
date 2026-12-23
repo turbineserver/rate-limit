@@ -15,9 +15,7 @@ import dev.turbineserver.rate_limit.{clientAddress, RateLimiter}
 // A line showing `r`'s status, its `Retry-After` and its body.
 answered(r: Response) -> string = s"${r.status} ${r.header("Retry-After")} ${r.text.trim}"
 
-@test(
-  "a burst is taken at once, the next refused `429` with `Retry-After`, and tokens come back at the rate"
-)
+@test("a burst is taken at once, the next refused `429` with `Retry-After`, and tokens come back at the rate")
 burstAndRefill()
   val c = TestClock()
   val limiter = RateLimiter(2, seconds(1), burst = 3, clock = c.read)
@@ -95,9 +93,7 @@ ownKey()
   )
   assertEq([kh(ServerRequest("GET", "/")).status, kh(ServerRequest("GET", "/")).status], [204, 429])
 
-@test(
-  "at most `maxKeys` buckets are held: a full one is forgotten first, and where none is, the one nearest full"
-)
+@test("at most `maxKeys` buckets are held: a full one is forgotten first, and where none is, the one nearest full")
 boundedBuckets()
   val c = TestClock()
   c.at(100000)
@@ -162,9 +158,7 @@ threadsManyKeys()
     w.join()
   assertEq([own.load(), common.load(), perKey.size], [24, 3, 9])
 
-@test(
-  "the smallest limits are taken: a rate, a burst and `maxKeys` of one, a thousand tokens a millisecond"
-)
+@test("the smallest limits are taken: a rate, a burst and `maxKeys` of one, a thousand tokens a millisecond")
 smallestLimits()
   assertEq(RateLimiter(1, seconds(1)).rate, 1)
   assertEq(RateLimiter(5, seconds(1), burst = 1).burst, 1)

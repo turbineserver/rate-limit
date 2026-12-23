@@ -60,9 +60,7 @@ readmeServe()
   assertEq(s"${refused.status} ${refused.header("Retry-After").isDefined}", "429 true")
   assertEq(http.get(base + "/api/items").ok.get.text, "the items")
 
-@test(
-  "the README's claims: 20 requests under `/api` at once, the 21st refused, `/health` unlimited"
-)
+@test("the README's claims: 20 requests under `/api` at once, the 21st refused, `/health` unlimited")
 readmeClaims()
   val table = readmeApp.compile().ok.get
   for _ in 0..<20
@@ -79,9 +77,7 @@ readmeBuilder()
     assertEq(readmeStatus(table, "/api/items"), 200)
   assertEq([readmeStatus(table, "/api/items"), readmeStatus(table, "/health")], [429, 200])
 
-@test(
-  "the README's limiter: its defaults, `admit` and `size`, one limiter's middleware shared by two routers"
-)
+@test("the README's limiter: its defaults, `admit` and `size`, one limiter's middleware shared by two routers")
 readmeLimiter()
   val c = TestClock()
   val limiter = RateLimiter(2, seconds(1), clock = c.read)
@@ -104,48 +100,45 @@ readmeLimiter()
 readmePerTrap()
   _ = rateLimit(1000001, seconds(1))
 
-@test(
-  "the README's proxy claim: clients behind a proxy share its bucket, whatever `X-Forwarded-For` says"
-)
+@test("the README's proxy claim: clients behind a proxy share its bucket, whatever `X-Forwarded-For` says")
 readmeProxy()
   val table = readmeApp.compile().ok.get
-  val forwardedFrom = (client: string) -> table.handle(
-    ServerRequest("POST", "/login", Vector(("X-Forwarded-For", client)), remote = Some("10.1.2.3"))
-  ).status
+  val forwardedFrom = (client: string) -> table.handle(ServerRequest(
+    "POST",
+    "/login",
+    Vector(("X-Forwarded-For", client)),
+    remote = Some("10.1.2.3"),
+  )).status
   val first = Vector.tabulate(5, n -> forwardedFrom(s"1.1.1.$n"))
   assertEq(first, [200, 200, 200, 200, 200])
   assertEq(forwardedFrom("2.2.2.2"), 429)
 
-@test(
-  "the README's proxy example: behind a trusted proxy each client has its own bucket, behind another peer not"
-)
+@test("the README's proxy example: behind a trusted proxy each client has its own bucket, behind another peer not")
 readmeProxyExample()
   val table = readmeProxied.compile().ok.get
-  val via = (peer: string, client: string) -> table.handle(
-    ServerRequest("GET", "/items", Vector(("X-Forwarded-For", client)), remote = Some(peer))
-  ).status
+  val via = (peer: string, client: string) -> table.handle(ServerRequest(
+    "GET",
+    "/items",
+    Vector(("X-Forwarded-For", client)),
+    remote = Some(peer),
+  )).status
   assertEq(Vector.tabulate(11, _ -> via("10.1.2.3", "1.1.1.1")).last, 429)
   assertEq(via("10.1.2.3", "2.2.2.2"), 200)
   val dodging = Vector.tabulate(11, n -> via("198.51.100.7", s"3.3.3.$n"))
   assertEq(s"${dodging.take(10).forall(s -> s == 200)} ${dodging.last}", "true 429")
 
-@test(
-  "the README's scoping rule: the `404` and `405` limited, under a router mounted at `/` only from the root"
-)
+@test("the README's scoping rule: the `404` and `405` limited, under a router mounted at `/` only from the root")
 readmeWhereItApplies()
   val c = TestClock()
-  val api = router().use(
-    RateLimiter(1, seconds(60), clock = c.read).middleware
-  ).get("/items", readmeItems)
+  val api =
+    router().use(RateLimiter(1, seconds(60), clock = c.read).middleware).get("/items", readmeItems)
   val table = api.compile().ok.get
   assertEq(
     [readmeStatus(table, "/nothing"), readmeStatus(table, "/items", method = "DELETE")],
     [404, 429],
   )
-  val partly = router().get(
-    "/health",
-    _ -> Response.text(200, "ok"),
-  ).mount("/", api).compile().ok.get
+  val partly =
+    router().get("/health", _ -> Response.text(200, "ok")).mount("/", api).compile().ok.get
   assertEq([readmeStatus(partly, "/itemz"), readmeStatus(partly, "/itemz")], [404, 404])
   val whole = router()
     .use(RateLimiter(1, seconds(60), clock = c.read).middleware)
@@ -161,9 +154,7 @@ val readmeLimited = router
   use(rateLimit(1, seconds(60)))
   get("/items", readmeItems)
 
-@test(
-  "the README's error format example: the `429` is rendered by the router's format, with `Retry-After`"
-)
+@test("the README's error format example: the `429` is rendered by the router's format, with `Retry-After`")
 readmeErrorFormat()
   val table = readmeLimited.compile().ok.get
   val ask = () -> table.handle(ServerRequest("GET", "/items", remote = Some("1.1.1.1")))
