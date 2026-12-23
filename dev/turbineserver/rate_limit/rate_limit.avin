@@ -57,7 +57,7 @@ class RateLimiter(
     Ok(()) -> next(request)
     Err(wait) -> errorResponse(
       request,
-      StatusError(429).withHeader("Retry-After", retryAfter(wait).toString()),
+      StatusError(429).withHeader("Retry-After", retryAfter(wait).toString),
     )
 
   // Takes a token from the bucket of `k`: `Ok` where there was one, and `Err` of how long until the
