@@ -60,7 +60,9 @@ readmeServe()
   assertEq(s"${refused.status} ${refused.header("Retry-After").isDefined}", "429 true")
   assertEq(http.get(base + "/api/items").ok.get.text, "the items")
 
-@test("the README's claims: 20 requests under `/api` at once, the 21st refused, `/health` unlimited")
+@test(
+  "the README's claims: 20 requests under `/api` at once, the 21st refused, `/health` unlimited"
+)
 readmeClaims()
   val table = readmeApp.compile().ok.get
   for _ in 0..<20

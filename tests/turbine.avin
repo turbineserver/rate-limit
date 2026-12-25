@@ -34,10 +34,11 @@ builtApp(limiter: RateLimiter, counter: Counter) -> Router = router()
   .get("/open", named("open", counter))
   .mount(
     "/api",
-    router().use(limiter.middleware).get("/a", named("a", counter)).get("/b", named("b", counter)).post(
-      "/b",
-      named("posted", counter),
-    ),
+    router()
+      .use(limiter.middleware)
+      .get("/a", named("a", counter))
+      .get("/b", named("b", counter))
+      .post("/b", named("posted", counter)),
   )
 
 // The table `r` compiles to, trapping where it does not compile.
@@ -108,11 +109,15 @@ blockLimited()
 builtLimited()
   limitedAnswers(builtApp)
 
-@test("the table's own `404` and `405` inside the subtree count against the limit, in the block form")
+@test(
+  "the table's own `404` and `405` inside the subtree count against the limit, in the block form"
+)
 blockUnmatched()
   unmatchedAnswers(blockApp)
 
-@test("the table's own `404` and `405` inside the subtree count against the limit, in the builder form")
+@test(
+  "the table's own `404` and `405` inside the subtree count against the limit, in the builder form"
+)
 builtUnmatched()
   unmatchedAnswers(builtApp)
 
@@ -234,7 +239,9 @@ trustedProxyResolved()
   val at = (client: string) -> forwardedStatus(table, "10.0.0.5", client)
   assertEq([at("1.1.1.1"), at("2.2.2.2"), at("1.1.1.1"), at("2.2.2.2")], [200, 200, 429, 429])
 
-@test("a forwarded address from an untrusted peer is ignored: those requests share the peer's bucket")
+@test(
+  "a forwarded address from an untrusted peer is ignored: those requests share the peer's bucket"
+)
 untrustedPeerIgnored()
   val c = TestClock()
   val table = proxiedApp(RateLimiter(1, seconds(60), clock = c.read))
@@ -244,7 +251,9 @@ untrustedPeerIgnored()
   assertEq(forwardedStatus(table, "10.0.0.5", "203.0.113.9"), 429)
   assertEq(forwardedStatus(table, "10.0.0.5", "1.1.1.1"), 200)
 
-@test("two clients behind the same trusted proxy do not drain each other, nor the proxy's own bucket")
+@test(
+  "two clients behind the same trusted proxy do not drain each other, nor the proxy's own bucket"
+)
 trustedProxyClientsApart()
   val c = TestClock()
   val limiter = RateLimiter(1, seconds(60), burst = 3, clock = c.read)
@@ -313,10 +322,13 @@ refusalFormatFollowsRoute()
   val c = TestClock()
   val limiter = RateLimiter(1, seconds(60), burst = 1, clock = c.read)
   val inner = router().errorFormat(tagged("inner")).get("/x", named("x", Counter()))
-  val table = compiled(router().errorFormat(tagged("root")).use(limiter.middleware).get(
-    "/a",
-    named("a", Counter()),
-  ).mount("/in", inner))
+  val table = compiled(
+    router()
+      .errorFormat(tagged("root"))
+      .use(limiter.middleware)
+      .get("/a", named("a", Counter()))
+      .mount("/in", inner)
+  )
   assertEq(answerOf(table, "/in/x"), "200 None x")
   assertEq(answerOf(table, "/in/x"), "429 Some(60) inner 429")
   assertEq(answerOf(table, "/a"), "429 Some(60) root 429")
@@ -349,11 +361,8 @@ formatCannotLoseRetryAfter()
     s"${r.status} ${r.headers.filter(h -> h.0 == "Retry-After")} ${r.text}",
     "429 [(Retry-After, 60)] slow",
   )
-  val plain = compiled(router().use(RateLimiter(
-    1,
-    seconds(60),
-    burst = 1,
-    clock = c.read,
-  ).middleware).get("/a", named("a", Counter())))
+  val plain = compiled(router().use(
+    RateLimiter(1, seconds(60), burst = 1, clock = c.read).middleware
+  ).get("/a", named("a", Counter())))
   _ = plain.handle(from("k", "/a"))
   assertEq(plain.handle(from("k", "/a")).text, "Too Many Requests\n")
