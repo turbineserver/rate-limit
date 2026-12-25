@@ -1,6 +1,6 @@
-package { name = "rate-limit", version = "0.0.5", avin = "0.0.82", description = "Rate limiting for turbine: a middleware giving each client a token bucket and answering a request that finds it empty 429 with Retry-After, its route table's 404 and 405 included" }
+package { name = "rate-limit", version = "0.0.6", avin = "0.0.83", description = "Rate limiting for turbine: a middleware giving each client a token bucket and answering a request that finds it empty 429 with Retry-After, its route table's 404 and 405 included" }
 
 dependencies {
-  turbine { git = "github.com/turbineserver/turbine", version = "0.0.24" }
+  turbine { git = "github.com/turbineserver/turbine", version = "0.0.26" }
   resilience { git = "github.com/avin-lang/resilience", version = "0.0.3" }
 }
